@@ -1,0 +1,41 @@
+# The host adapter: what runs on the owner's machine, beside each AI tool.
+# It is a package of its own, apart from the kernel, and depends on nothing
+# outside Python's standard library: a hook runs at the start of every session,
+# so it must start fast and must never break because of someone else's release.
+
+[project]
+name = "daimonion-adapter"
+version = "0.0.1"
+description = "Connects the AI tools on a machine to a Daimonion kernel."
+# 3.11 is the oldest Python still common on the machines this is installed on.
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+daimonion-adapter = "daimonion_adapter.cli:main"
+
+[dependency-groups]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "pyright>=1.1.380",
+]
+
+[build-system]
+requires = ["uv_build>=0.11,<0.12"]
+build-backend = "uv_build"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+# E/F: errors. I: import order. B: likely bugs. UP: newer syntax. SIM: simpler forms.
+select = ["E", "F", "I", "B", "UP", "SIM"]
+
+[tool.pyright]
+include = ["src", "tests"]
+typeCheckingMode = "strict"
