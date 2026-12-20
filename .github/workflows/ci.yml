@@ -1,0 +1,57 @@
+# Runs the adapter's checks on every push to master and every pull request:
+# the tests, then the linter, the formatter and the type checker.
+#
+# The tests need no kernel and no network: they use a stand-in for the
+# `claude` command and temporary folders for everything the adapter writes.
+
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+# A newer push to the same branch makes the older run pointless.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  adapter:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest Python the adapter promises to run on, and the newest.
+        python: ["3.11", "3.14"]
+
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+
+      # --locked fails if uv.lock no longer matches pyproject.toml.
+      - name: Install
+        run: uv sync --locked
+
+      - name: Tests
+        run: uv run --no-sync pytest -q
+
+      - name: Lint
+        run: uv run --no-sync ruff check .
+
+      - name: Format
+        run: uv run --no-sync ruff format --check .
+
+      - name: Types
+        run: uv run --no-sync pyright

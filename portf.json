@@ -1,0 +1,35 @@
+{
+  "public_name": "Daimonion Adapters",
+  "kicker": "The kernel remembers everything. Something still has to tell your AI tool before you start typing.",
+  "url": "https://daimonion.dev",
+  "description": "The part of Daimonion that lives on your machine. Run it once and Daimonion stays wired into your AI tools: every session, in every tool, has your kernel behind it without you lifting a finger.",
+  "skip": false,
+  "portfolio": true,
+  "card_type": "integration",
+  "tech": [
+    "Python",
+    "Claude",
+    "MCP",
+    "Git"
+  ],
+  "detail_description": [
+    "Daimonion is the command center your AI tools plug into, running on a server you control. The adapters are the plug: a small command-line tool installed where you work. It connects each tool to the kernel and adds hooks, so whatever the kernel can do is there in the session. Today that means a briefing at the start of each one: who you are, how you like to work, and what this project has decided so far.",
+    "It is built to stay out of the way. It has no dependencies outside Python's standard library, so the hook runs in about a tenth of a second. If the kernel cannot be reached, the session starts anyway, with one line saying why. The token is read from your environment and never written to disk.",
+    "Install touches only what it adds and keeps a record of it, so remove takes out exactly that and nothing else. A project is known by its git remote, or by its folder when it has none, and nothing is written into the repository.",
+    "Claude Code is supported today. Codex is next, and each new host is one more module in the same package: one install, one command per tool."
+  ],
+  "links": [
+    {
+      "label": "daimonion",
+      "url": "https://daimonion.dev"
+    },
+    {
+      "label": "the kernel",
+      "url": "https://github.com/alxhdd/daimonion"
+    },
+    {
+      "label": "github",
+      "url": "https://github.com/alxhdd/daimonion-adapters"
+    }
+  ]
+}
