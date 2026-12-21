@@ -5,9 +5,14 @@ Written from spec/adapter.hhhop.
 Install connects Claude Code to the kernel in two places. The tool entry (how
 Claude Code reaches the kernel's tools) goes in through Claude Code's own
 `claude mcp` command, because the file it lives in is one Claude Code rewrites
-while it runs. The session-start hook goes into settings.json, which is the
-owner's file to edit, so it is changed with care: only our one hook is added or
-taken out, and the file is replaced in a single step.
+while it runs. The hooks go into settings.json, which is the owner's file to
+edit, so it is changed with care: only our own hooks are added or taken out,
+and the file is replaced in a single step.
+
+There are two kinds of hook. One runs when a session starts and prints the
+handover. The others send: at the end of a turn, after a tool and when a
+subagent stops they send the kernel what is new in the session's own files,
+in the background, so that a session never waits for them (sending.py).
 
 The token is only ever read from the environment. Nothing here writes it to a
 file, prints it or puts it in an error.
@@ -21,7 +26,14 @@ import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
-from typing import NamedTuple, cast
+from typing import TYPE_CHECKING, NamedTuple, cast
+
+# Only for the type checker: the session-start hook runs this module at every
+# session start, and must not pay for what only sending needs.
+if TYPE_CHECKING:
+    from datetime import date, datetime
+
+    from daimonion_adapter.sending import Place, StoreFile
 
 TOKEN_VARIABLE = "DAIMONION_TOKEN"  # the machine's token; read from the environment, kept nowhere
 URL_VARIABLE = "DAIMONION_URL"  # the kernel's address; wins over the one install recorded
@@ -33,6 +45,11 @@ GIT_SECONDS = 2  # each question put to git
 KERNEL_SECONDS = 3  # the request to the kernel
 
 _HOST = "claude-code"
+_VERSION = "0.0.1"
+# When the sending hook runs: at the end of a turn, after a tool, after a
+# failed tool and when a subagent stops.
+_SENDING_EVENTS = ("Stop", "PostToolUse", "PostToolUseFailure", "SubagentStop")
+_EVENTS = ("SessionStart", *_SENDING_EVENTS)
 # The header exactly as Claude Code must store it: Claude Code fills the
 # variable in from its own environment each time it connects.
 _AUTHORIZATION = "Bearer ${" + TOKEN_VARIABLE + "}"
@@ -58,8 +75,24 @@ class Installed(NamedTuple):
 
     host: str  # claude-code
     url: str  # the kernel's address
-    hook: str  # the hook command, exactly as written into the host's settings
+    # Every hook command install wrote, exactly as written into the host's
+    # settings: the session-start hook first, then the sending hooks.
+    hooks: tuple[str, ...]
     tool_entry: bool  # whether install added the tool entry itself
+
+    @property
+    def hook(self) -> str:
+        """The session-start hook's command."""
+        return self.hooks[0]
+
+
+class HistoryPreview(NamedTuple):
+    """The sessions from before the install: how many, and how much they hold."""
+
+    sessions: int
+    bytes: int
+    oldest: "date | None"
+    newest: "date | None"
 
 
 class AlreadyThere(Exception):
@@ -133,19 +166,22 @@ class ClaudeCodeAdapter:
         else:
             raise AlreadyThere(f"{TOOL_ENTRY} ({found.scope}; {found.kind} {found.address})")
 
-        hook = _hook_command()
+        hooks = _hook_commands()
         changed = False
-        if record is not None and record.hook != hook:
-            # An earlier install from another Python: its hook would run a stale copy.
-            changed = _take_out_hook(settings, record.hook)
-        if not _has_hook(settings, hook):
-            _put_in_hook(settings, hook)
-            changed = True
+        for old in record.hooks if record is not None else ():
+            if old not in hooks:
+                # An earlier install from another Python: its hook would run a stale copy.
+                changed = _take_out_hook(settings, old) or changed
+        for command in hooks:
+            for event, hook in _placements(command):
+                if hook not in _hooks_at(settings, event):
+                    _put_in_hook(settings, event, hook)
+                    changed = True
         if changed:
             _keep_first_copy(path)
             _replace_file(path, _as_text(settings))
 
-        new = Installed(host=_HOST, url=url, hook=hook, tool_entry=added)
+        new = Installed(host=_HOST, url=url, hooks=hooks, tool_entry=added)
         if new != record:
             folder = _kit_folder()
             folder.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -169,14 +205,15 @@ class ClaudeCodeAdapter:
         except SettingsUnreadable:
             self._say(f"{path} is not valid JSON, so the hook was left in it.")
         else:
-            if _take_out_hook(settings, record.hook):
+            removed = [_take_out_hook(settings, command) for command in record.hooks]
+            if any(removed):
                 if settings or _first_copy(path).exists():
                     _replace_file(path, _as_text(settings))
                 else:
                     # No copy was kept, so there was no file before install:
                     # an empty one is not how things were.
                     path.unlink()
-            elif _mentions(settings, record.hook):
+            if any(_mentions(settings, command) for command in record.hooks):
                 self._say(f"The hook in {path} has been edited since install, so it was left.")
 
         if record.tool_entry:
@@ -224,6 +261,96 @@ class ClaudeCodeAdapter:
         thread.start()
         thread.join(_HOOK_BUDGET)
         return result[0] if result else f"{_UNREACHABLE} in time."
+
+    def send(self, input: str, look_again: bool = True) -> int:
+        """The sending hook: send the kernel what is new in a session's own files.
+
+        Takes what Claude Code hands a hook. Understands none of what it
+        sends. Returns how many entries the kernel answered for; nothing is
+        sent without a token or when the input names no session file.
+        """
+        token = os.environ.get(TOKEN_VARIABLE)
+        try:
+            given = _as_object(json.loads(input))
+        except ValueError:
+            given = None
+        if not token or given is None:
+            return 0
+        session, transcript = given.get("session_id"), given.get("transcript_path")
+        if not isinstance(session, str) or not session or not isinstance(transcript, str):
+            return 0
+        cwd = given.get("cwd")
+        return _send(
+            token,
+            session,
+            Path(transcript),
+            _place(cwd if isinstance(cwd, str) and cwd else os.getcwd()),
+            look_again,
+            time.monotonic() + _send_limit(),
+        )
+
+    def send_waiting(self) -> int:
+        """Send what other sessions on this machine still have unsent.
+
+        Run in the background whenever any session starts: the last lines of
+        a session nobody opened again, and whatever waited while the kernel
+        could not be reached. Only sessions that already have a note are
+        looked at; a session from before the install is history.
+        """
+        from daimonion_adapter import sending
+
+        token = os.environ.get(TOKEN_VARIABLE)
+        if not token:
+            return 0
+        deadline = time.monotonic() + _send_limit()
+        sent = 0
+        for path, note in sending.notes(_kit_folder()):
+            session, transcript = note.get("session"), Path(cast(str, note["transcript"]))
+            if not isinstance(session, str) or time.monotonic() >= deadline:
+                continue
+            try:
+                waiting = note.get("unfinished") is not False or (
+                    _last_change(transcript) > path.stat().st_mtime_ns
+                )
+            except OSError:
+                # The session's file is gone: Claude Code removed it, and what
+                # was sent of it is all there will be.
+                continue
+            if waiting:
+                place = sending.place_of(note) or _place(_folder_of(transcript))
+                sent += _send(token, session, transcript, place, False, deadline)
+        return sent
+
+    def history(self, folder: str | None = None, since: "date | None" = None) -> HistoryPreview:
+        """What send_history would send: the sessions on this machine that have no note."""
+        return _preview(_history(folder, since))
+
+    def send_history(
+        self, folder: str | None = None, since: "date | None" = None
+    ) -> HistoryPreview:
+        """Send the sessions from before the install, oldest first; return what was sent.
+
+        Only ever run by the owner, from the command line. A session sent in
+        full has a note and is no longer history, so running it again sends
+        only what the kernel does not have.
+        """
+        from daimonion_adapter import sending
+
+        token = os.environ.get(TOKEN_VARIABLE)
+        sent: list[_Old] = []
+        if not token:
+            return _preview(sent)
+        for old in _history(folder, since):
+            place = _place(_folder_of(old.transcript))
+            # No end to wait for: an old session has stopped growing.
+            _send(token, old.session, old.transcript, place, False, time.monotonic() + 3600)
+            note = sending.read_note(_kit_folder(), old.session)
+            if note is None or note.get("unfinished") is not False:
+                # The kernel stopped answering. What is left is sent by the next run.
+                self._say("The kernel stopped answering; run the command again for the rest.")
+                break
+            sent.append(old)
+        return _preview(sent)
 
 
 # The hook's work
@@ -318,6 +445,161 @@ def _ask_kernel(url: str, body: bytes, seconds: float) -> str:
     return text
 
 
+# Sending
+
+
+def _send_limit() -> int:
+    from daimonion_adapter.sending import SEND_LIMIT_SECONDS
+
+    return SEND_LIMIT_SECONDS
+
+
+class _Old(NamedTuple):
+    session: str
+    transcript: Path
+    bytes: int
+    started: "datetime"
+
+
+def _send(
+    token: str, session: str, transcript: Path, place: "Place", look_again: bool, deadline: float
+) -> int:
+    from daimonion_adapter import sending
+
+    target = sending.Target(_kernel_url(), token, _HOST, _VERSION)
+    return sending.send_session(
+        target,
+        _kit_folder(),
+        session,
+        transcript,
+        place,
+        lambda: _store_files(session, transcript),
+        look_again,
+        deadline,
+    )
+
+
+def _store_files(session: str, transcript: Path) -> "list[StoreFile]":
+    """A session's store: its own file first, then every file in the folder beside it.
+
+    Claude Code keeps subagents' transcripts and large tool output in a
+    folder named like the session file. That layout was seen on disk and is
+    not documented, so nothing here depends on what a file is: a subagent's
+    transcript is known by where it is and how it is named, and any other
+    file is sent whole for the kernel's reader to decide.
+    """
+    from daimonion_adapter.sending import StoreFile
+
+    files = [StoreFile("transcript", transcript, True, session, None)]
+    folder = transcript.with_suffix("")
+    if not folder.is_dir():
+        return files
+    for path in sorted(folder.rglob("*")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        name = path.relative_to(folder).as_posix()
+        if name.startswith("subagents/") and name.endswith(".jsonl"):
+            # A session of its own: the parent's id and the subagent's, joined.
+            child = f"{session}/{name.removesuffix('.jsonl')}"
+            files.append(StoreFile(name, path, True, child, session))
+        else:
+            files.append(StoreFile(name, path, False, session, None))
+    return files
+
+
+def _last_change(transcript: Path) -> int:
+    """When a session's store last changed. Raises OSError when its file is gone."""
+    newest = transcript.stat().st_mtime_ns
+    folder = transcript.with_suffix("")
+    if folder.is_dir():
+        for path in folder.rglob("*"):
+            try:
+                newest = max(newest, path.stat().st_mtime_ns)
+            except OSError:
+                continue
+    return newest
+
+
+def _place(folder: str) -> "Place":
+    from daimonion_adapter.repository import repository_of
+    from daimonion_adapter.sending import Place
+
+    folder = os.path.realpath(folder)
+    repository = repository_of(folder, GIT_SECONDS)
+    return Place(folder, repository.root, repository.main_root, repository.remote)
+
+
+def _folder_of(transcript: Path) -> str:
+    """The folder a session was started in, read from its own file.
+
+    The one place the adapter looks inside a session file, and only for
+    this: a hook is told the folder, and a session found on disk is not.
+    Claude Code writes it on most lines as "cwd". When no line near the top
+    has one, the folder is the one the file is in, which is in no repository.
+    """
+    try:
+        with transcript.open("rb") as handle:
+            for _ in range(200):
+                line = handle.readline(1024 * 1024)
+                if not line:
+                    break
+                try:
+                    held = _as_object(json.loads(line))
+                except ValueError:
+                    continue
+                cwd = held.get("cwd") if held else None
+                if isinstance(cwd, str) and os.path.isabs(cwd):
+                    return cwd
+    except OSError:
+        pass
+    return str(transcript.parent)
+
+
+def _history(folder: str | None, since: "date | None") -> list[_Old]:
+    """The sessions on this machine that have no note, oldest first."""
+    from datetime import datetime
+
+    from daimonion_adapter import sending
+
+    projects = _settings_path().parent / "projects"
+    if not projects.is_dir():
+        raise HostMissing(f"Claude Code keeps no sessions in {projects}")
+    within = os.path.realpath(folder) if folder else None
+    found: list[_Old] = []
+    for transcript in projects.glob("*/*.jsonl"):
+        session = transcript.stem
+        if sending.read_note(_kit_folder(), session) is not None:
+            continue
+        try:
+            status = transcript.stat()
+            size = status.st_size
+            beside = transcript.with_suffix("")
+            if beside.is_dir():
+                size += sum(p.stat().st_size for p in beside.rglob("*") if p.is_file())
+        except OSError:
+            continue
+        # When it was made, where the system records that; otherwise when it last changed.
+        started = datetime.fromtimestamp(getattr(status, "st_birthtime", status.st_mtime))
+        if since is not None and started.date() < since:
+            continue
+        if within is not None:
+            at = os.path.realpath(_folder_of(transcript))
+            if at != within and not at.startswith(within.rstrip(os.sep) + os.sep):
+                continue
+        found.append(_Old(session, transcript, size, started))
+    return sorted(found, key=lambda old: old.started)
+
+
+def _preview(sessions: list[_Old]) -> HistoryPreview:
+    days = [old.started.date() for old in sessions]
+    return HistoryPreview(
+        len(sessions),
+        sum(old.bytes for old in sessions),
+        min(days) if days else None,
+        max(days) if days else None,
+    )
+
+
 def _kernel_url() -> str:
     url = os.environ.get(URL_VARIABLE)
     if not url:
@@ -341,15 +623,21 @@ def _read_record() -> Installed | None:
         return None
     if held is None:
         return None
-    host, url, hook, tool_entry = (held.get(key) for key in ("host", "url", "hook", "tool_entry"))
+    host, url, tool_entry = (held.get(key) for key in ("host", "url", "tool_entry"))
+    # A record from before there were sending hooks holds one command, under "hook".
+    hooks = held.get("hooks", [held.get("hook")])
     if (
         host != _HOST
         or not isinstance(url, str)
-        or not isinstance(hook, str)
+        or not isinstance(hooks, list)
+        or not hooks
+        or not all(isinstance(hook, str) for hook in cast("list[object]", hooks))
         or not isinstance(tool_entry, bool)
     ):
         return None
-    return Installed(host=_HOST, url=url, hook=hook, tool_entry=tool_entry)
+    return Installed(
+        host=_HOST, url=url, hooks=tuple(cast("list[str]", hooks)), tool_entry=tool_entry
+    )
 
 
 # The host's settings file
@@ -373,24 +661,33 @@ def _read_settings(path: Path) -> Json:
     except ValueError as problem:
         raise SettingsUnreadable(str(path)) from problem
     # Valid JSON of a shape hooks cannot be added to is just as unsafe to edit.
-    if settings is None or _hook_groups(settings) is None:
+    if settings is None or any(_hook_groups(settings, event) is None for event in _EVENTS):
         raise SettingsUnreadable(str(path))
     return settings
 
 
-def _hook_groups(settings: Json) -> list[object] | None:
-    """The session-start groups, empty when there are none; None when the shape is not known."""
+def _hook_groups(settings: Json, event: str) -> list[object] | None:
+    """An event's groups, empty when there are none; None when the shape is not known."""
     hooks = settings.get("hooks", {})
     if not isinstance(hooks, dict):
         return None
-    groups = cast(Json, hooks).get("SessionStart", [])
+    groups = cast(Json, hooks).get(event, [])
     return cast("list[object]", groups) if isinstance(groups, list) else None
 
 
-def _our_hook(command: str) -> Json:
-    # The timeout is always written: the host's own default is far too long for
-    # something that runs before every session.
-    return {"type": "command", "command": command, "timeout": HOOK_SECONDS}
+def _placements(command: str) -> list[tuple[str, Json]]:
+    """Where a hook command of ours goes: each event, and the hook exactly as written there."""
+    if command.endswith(" hook session-start"):
+        # The timeout is always written: the host's own default is far too
+        # long for something that runs before every session.
+        return [("SessionStart", {"type": "command", "command": command, "timeout": HOOK_SECONDS})]
+    # Marked to run in the background, so that the session never waits for it.
+    background: Json = {"type": "command", "command": command, "async": True}
+    if command.endswith(" hook send-waiting"):
+        return [("SessionStart", background)]
+    if command.endswith(" hook send"):
+        return [(event, background) for event in _SENDING_EVENTS]
+    return []
 
 
 def _hooks_in(group: object) -> list[object]:
@@ -399,48 +696,50 @@ def _hooks_in(group: object) -> list[object]:
     return cast("list[object]", hooks) if isinstance(hooks, list) else []
 
 
-def _has_hook(settings: Json, command: str) -> bool:
-    ours = _our_hook(command)
-    return any(hook == ours for group in _hook_groups(settings) or [] for hook in _hooks_in(group))
+def _hooks_at(settings: Json, event: str) -> list[object]:
+    """Every hook the settings hold for an event, whichever group it is in."""
+    return [hook for group in _hook_groups(settings, event) or [] for hook in _hooks_in(group)]
 
 
 def _mentions(settings: Json, command: str) -> bool:
     """Whether some hook still runs the command, though no longer exactly as install wrote it."""
     return any(
         (_as_object(hook) or {}).get("command") == command
-        for group in _hook_groups(settings) or []
-        for hook in _hooks_in(group)
+        for event in _EVENTS
+        for hook in _hooks_at(settings, event)
     )
 
 
-def _put_in_hook(settings: Json, command: str) -> None:
-    # A group of its own with no matcher, so that it runs however the session
-    # starts and the owner's groups are not touched.
+def _put_in_hook(settings: Json, event: str, hook: Json) -> None:
+    # A group of its own with no matcher, so that it runs every time and the
+    # owner's groups are not touched.
     hooks = cast(Json, settings.setdefault("hooks", {}))
-    groups = cast("list[object]", hooks.setdefault("SessionStart", []))
-    groups.append({"hooks": [_our_hook(command)]})
+    groups = cast("list[object]", hooks.setdefault(event, []))
+    groups.append({"hooks": [hook]})
 
 
 def _take_out_hook(settings: Json, command: str) -> bool:
     """Remove the hook where it is exactly as install wrote it. True if anything was removed."""
-    ours = _our_hook(command)
-    groups = _hook_groups(settings) or []
     removed = False
-    for group in list(groups):
-        held = _hooks_in(group)
-        if ours not in held:
-            continue
-        held[:] = [hook for hook in held if hook != ours]
-        removed = True
-        if not held:
-            groups.remove(group)
-    if removed:
-        # Whatever the removal left empty goes too, so the file ends as it began.
-        hooks = cast(Json, settings["hooks"])
-        if not groups:
-            del hooks["SessionStart"]
-        if not hooks:
-            del settings["hooks"]
+    for event, ours in _placements(command):
+        groups = _hook_groups(settings, event) or []
+        here = False
+        for group in list(groups):
+            held = _hooks_in(group)
+            if ours not in held:
+                continue
+            held[:] = [hook for hook in held if hook != ours]
+            here = True
+            if not held:
+                groups.remove(group)
+        if here:
+            removed = True
+            # Whatever the removal left empty goes too, so the file ends as it began.
+            hooks = cast(Json, settings["hooks"])
+            if not groups:
+                del hooks[event]
+            if not hooks:
+                del settings["hooks"]
     return removed
 
 
@@ -486,14 +785,15 @@ def _replace_file(path: Path, text: str) -> None:
 # The host's own command
 
 
-def _hook_command() -> str:
+def _hook_commands() -> tuple[str, ...]:
     # The full path of the Python this adapter is installed in, so the command
     # works from any folder and whatever the shell's PATH is. -I keeps the
     # session's folder off Python's import path: without it a file named
     # json.py in some project would be run in place of the real one.
     import shlex
 
-    return f"{shlex.quote(sys.executable)} -I -m daimonion_adapter hook session-start"
+    run = f"{shlex.quote(sys.executable)} -I -m daimonion_adapter hook "
+    return (run + "session-start", run + "send", run + "send-waiting")
 
 
 def _claude(*arguments: str) -> "subprocess.CompletedProcess[str]":
