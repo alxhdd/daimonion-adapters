@@ -31,6 +31,9 @@ OWN_SETTINGS: dict[str, object] = {
     },
     "env": {"EDITOR": "vim"},
 }
+# When the sending hook runs: the end of a turn, after a tool, after a failed
+# tool, and when a subagent stops.
+SENDING_EVENTS = ["Stop", "PostToolUse", "PostToolUseFailure", "SubagentStop"]
 OUR_ENTRY = {
     "type": "http",
     "url": "http://localhost:8787/mcp",
@@ -57,20 +60,30 @@ def test_install_then_remove_leaves_settings_as_they_were(machine: Machine) -> N
     record = adapter.install()
 
     assert record == Installed(
-        host="claude-code", url="http://localhost:8787", hook=record.hook, tool_entry=True
+        host="claude-code", url="http://localhost:8787", hooks=record.hooks, tool_entry=True
     )
+    start, send, waiting = record.hooks
     assert json.loads(machine.record.read_text()) == {
         "host": "claude-code",
         "url": "http://localhost:8787",
-        "hook": record.hook,
+        "hooks": [start, send, waiting],
         "tool_entry": True,
     }
-    # Everything that was there, in the same order, and after it the one hook.
+    # Everything that was there, in the same order, and after it our hooks.
     after = json.loads(machine.settings.read_text())
     assert list(after) == list(OWN_SETTINGS)
-    ours = {"hooks": [{"type": "command", "command": record.hook, "timeout": 5}]}
-    assert after["hooks"]["SessionStart"] == [*OWN_SESSION_START, ours]
-    after["hooks"]["SessionStart"].pop()
+    hooks = after["hooks"]
+    assert list(hooks) == ["PreToolUse", "SessionStart", *SENDING_EVENTS]
+    assert hooks["SessionStart"] == [
+        *OWN_SESSION_START,
+        {"hooks": [{"type": "command", "command": start, "timeout": 5}]},
+        {"hooks": [{"type": "command", "command": waiting, "async": True}]},
+    ]
+    for event in SENDING_EVENTS:
+        assert hooks.pop(event) == [
+            {"hooks": [{"type": "command", "command": send, "async": True}]}
+        ]
+    del hooks["SessionStart"][-2:]
     assert after == OWN_SETTINGS
     assert machine.tool_entries() == {"daimonion": OUR_ENTRY}
 
@@ -98,7 +111,8 @@ def test_the_hook_runs_for_every_way_a_session_starts_with_its_own_time_limit(
 
     # No matcher: a matcher would limit the hook to some ways of starting.
     assert session_start_groups(machine) == [
-        {"hooks": [{"type": "command", "command": record.hook, "timeout": 5}]}
+        {"hooks": [{"type": "command", "command": record.hook, "timeout": 5}]},
+        {"hooks": [{"type": "command", "command": record.hooks[2], "async": True}]},
     ]
     # A full path, so the command does not depend on the folder or the shell's PATH.
     assert os.path.isabs(record.hook.split()[0])
@@ -134,7 +148,7 @@ def test_with_no_settings_file_install_makes_one_and_remove_takes_it_away(
     adapter = ClaudeCodeAdapter(say=lambda line: None)
 
     adapter.install()
-    assert len(session_start_groups(machine)) == 1
+    assert len(session_start_groups(machine)) == 2
 
     adapter.remove()
     assert not machine.settings.exists()
@@ -199,7 +213,7 @@ def test_installing_to_a_new_address_moves_the_entry_install_added(machine: Mach
     assert record.url == "http://kernel.example:9000"
     assert record.tool_entry is True
     assert machine.tool_entries()["daimonion"]["url"] == "http://kernel.example:9000/mcp"
-    assert len(session_start_groups(machine)) == 1
+    assert len(session_start_groups(machine)) == 2
 
 
 @pytest.mark.parametrize(
@@ -339,7 +353,9 @@ def test_a_hook_the_owner_edited_is_left_and_remove_says_so(machine: Machine) ->
 
     assert adapter.remove() is True
 
-    assert json.loads(machine.settings.read_text()) == settings
+    # The sending hooks go; the one that was edited is all that is left.
+    edited = settings["hooks"]["SessionStart"][0]
+    assert json.loads(machine.settings.read_text()) == {"hooks": {"SessionStart": [edited]}}
     assert len(said) == 1
     assert "edited" in said[0]
     assert not machine.record.exists()
@@ -415,3 +431,24 @@ def test_the_command_line_installs_to_the_address_it_is_given(
     assert main(["remove", "claude-code"]) == 0
     assert main(["remove", "claude-code"]) == 0
     assert capsys.readouterr().out.splitlines()[-1] == "Nothing was installed."
+
+
+def test_installing_over_a_record_from_before_adds_the_sending_hooks(machine: Machine) -> None:
+    adapter = ClaudeCodeAdapter(say=lambda line: None)
+    record = adapter.install()
+    # As an install from before there were sending hooks left things: one
+    # hook in the settings, and a record that names it under "hook".
+    settings = json.loads(machine.settings.read_text())
+    settings["hooks"] = {"SessionStart": settings["hooks"]["SessionStart"][:1]}
+    machine.settings.write_text(json.dumps(settings))
+    old = {"host": "claude-code", "url": record.url, "hook": record.hook, "tool_entry": True}
+    machine.record.write_text(json.dumps(old))
+
+    assert adapter.install() == record
+    assert json.loads(machine.record.read_text())["hooks"] == list(record.hooks)
+    hooks = json.loads(machine.settings.read_text())["hooks"]
+    assert list(hooks) == ["SessionStart", *SENDING_EVENTS]
+    assert len(hooks["SessionStart"]) == 2
+
+    assert adapter.remove() is True
+    assert json.loads(machine.settings.read_text()) == {}
